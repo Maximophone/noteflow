@@ -19,8 +19,8 @@ was, so the forms the user filled in are a direct test. Over 37 meetings and 837
 - 158 were shown for review (4.3 per meeting) and 51 of those were changed.
 
 Of the 51 corrections, 12 were on organisations that the tracked list now drops. The
-list was merged on 11-10 but the service only picked it up on 11-23 (the first "Ignored
-untracked organisations" log line), so that cause is already gone. Five were "Lizzie":
+list has been live since the service restart on 11-11, and all 12 are from meetings of
+11-10 or earlier, so that cause is already gone. Five were "Lizzie":
 her note was renamed in Obsidian, which rewrites the links in the transcripts but not
 `entity_registry.json`, so the old name kept being suggested. The rest were first names,
 garbled names and people new to the vault.
