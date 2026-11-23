@@ -15,7 +15,8 @@ to regenerate them.
     python scripts/prefill_entity_descriptions.py --cutoff 2026-09-15 --out /tmp/x.md
 
 --cutoff ignores dated log entries from that day on, so a replay of later meetings
-(scripts/entity_resolution_eval.py --descriptions) cannot see their outcome.
+(scripts/entity_resolution_eval.py --descriptions X --descriptions-since CUTOFF) cannot
+see their outcome.
 """
 
 import argparse

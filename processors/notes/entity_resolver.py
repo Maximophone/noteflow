@@ -13,6 +13,7 @@ import json
 import os
 import re
 import asyncio
+import time
 
 from .base import NoteProcessor
 from .speaker_identifier import SpeakerIdentifier
@@ -21,6 +22,7 @@ from ..common.obsidian_form import validate_wikilink_field, validate_choice_fiel
 from . import entity_confidence
 from .entity_registry import (
     AliasEvidence, EntityRegistry, entity_key, load_descriptions, load_tracked_orgs, normalize_alias,
+    vault_entity_notes,
 )
 from ai_core import AI
 from ai_core.types import Message, MessageContent
@@ -76,9 +78,9 @@ class EntityResolver(NoteProcessor):
     ENTITY_TYPES = {"people", "org"}
     
     # Answers at least this likely to be right are applied without review.
-    # In the 2026-10-27 replay (scripts/entity_resolution_eval.py) this auto-accepted
-    # 70% of entities, of which 0.8% disagreed with the user's past answer. 0.97
-    # would auto-accept 64% with 0.5% disagreeing.
+    # In the 2026-11-23 replay (scripts/entity_resolution_eval.py) this auto-accepted
+    # 78% of entities, of which 0.9% disagreed with the user's past answer. 0.97
+    # would auto-accept 73% with 0.8% disagreeing, 0.90 would auto-accept 84% with 1.2%.
     AUTO_ACCEPT_THRESHOLD = 0.95
     
     # Form markers
@@ -95,6 +97,9 @@ class EntityResolver(NoteProcessor):
         self.descriptions_path = PATHS.vault_path / "KnowledgeBot" / "Entity Descriptions.md"
         # The only organisations that get linked; see load_tracked_orgs
         self.tracked_orgs_path = PATHS.vault_path / "KnowledgeBot" / "Tracked Organisations.md"
+        # Where the vault keeps a note per entity, and the type of each folder's notes.
+        # People there are candidates even if no meeting has linked them yet.
+        self.vault_note_folders = {PATHS.people_path: "people", PATHS.vault_path / "Company": "org"}
     
     # Start date for automatic processing (YYYY-MM-DD)
     # Files before this date will be skipped unless they have 'force_entity_resolution' tag
@@ -258,18 +263,51 @@ class EntityResolver(NoteProcessor):
         """
         if self.registry_path.exists():
             registry = EntityRegistry(self.registry_path, f"[[{USER_NAME}]]")
+            if registry.version < EntityRegistry.VERSION:
+                # Saved before the latest outcomes of each spelling were kept
+                logger.info("Upgrading entity registry: reading past resolutions")
+                registry.backfill_recent(self._past_resolutions())
+                registry.save()
         else:
             registry = self._build_registry()
             registry.save()
         registry.curated = load_descriptions(self.descriptions_path)
         registry.tracked_orgs = load_tracked_orgs(self.tracked_orgs_path)
+        registry.vault_notes = self._vault_notes()
         return registry
+
+    # Seconds a scan of the vault's entity folders is reused for
+    VAULT_NOTES_TTL = 300
+    _vault_notes_cache: Dict[tuple, tuple] = {}
+
+    def _vault_notes(self) -> Optional[Dict[str, tuple]]:
+        """The notes in the vault's People and Company folders, or None if unreadable."""
+        folders = self.vault_note_folders
+        cache_key = tuple(str(f) for f in folders)
+        cached = self._vault_notes_cache.get(cache_key)
+        if cached and time.monotonic() - cached[0] < self.VAULT_NOTES_TTL:
+            return cached[1]
+        try:
+            notes = vault_entity_notes(folders)
+        except OSError as e:
+            logger.warning("Could not list the vault's entity notes: %s", e)
+            return None
+        self._vault_notes_cache[cache_key] = (time.monotonic(), notes)
+        return notes
 
     def _build_registry(self) -> EntityRegistry:
         """Build the registry from the resolved_entities of every past note."""
         logger.info("Building entity registry from past resolutions")
+        meetings = self._past_resolutions()
+        registry = EntityRegistry.rebuild(self.registry_path, f"[[{USER_NAME}]]", meetings)
+        logger.info("Built entity registry: %d entities from %d notes", len(registry.entities), len(meetings))
+        return registry
+
+    def _past_resolutions(self) -> List[tuple]:
+        """(filename, date, resolved_entities, attendees) of every resolved note."""
         meetings = []
-        for directory in {self.input_dir, PATHS.transcriptions}:
+        # Both resolvers (transcripts, email digests) feed the one registry
+        for directory in {self.input_dir, PATHS.transcriptions, PATHS.email_digests}:
             for path in sorted(Path(directory).glob("*.md")):
                 try:
                     content = path.read_text(encoding="utf-8")
@@ -286,9 +324,7 @@ class EntityResolver(NoteProcessor):
                         frontmatter["resolved_entities"],
                         self._attendees(frontmatter),
                     ))
-        registry = EntityRegistry.rebuild(self.registry_path, f"[[{USER_NAME}]]", meetings)
-        logger.info("Built entity registry: %d entities from %d notes", len(registry.entities), len(meetings))
-        return registry
+        return meetings
 
     @staticmethod
     def _attendees(frontmatter: Dict) -> List[str]:
@@ -517,6 +553,8 @@ class EntityResolver(NoteProcessor):
     # ===== Resolution =====
 
     MAX_PROMPT_CANDIDATES = 5
+    # Latest answers shown for a spelling whose history is split
+    MAX_PROMPT_RECENT = 5
     # Attendees come from the speaker identification the user has already
     # confirmed, so a close spelling of one of them is all but certain. The
     # model cannot see that for someone at their first meeting, whom it
@@ -535,6 +573,13 @@ class EntityResolver(NoteProcessor):
             if ev.rejected:
                 past.append(f"left unlinked x{ev.rejected}")
             history = ", ".join(past) if past else "never seen"
+            if len(set(ev.recent)) > 1:
+                # The counts are all-time; who a first name means drifts
+                latest = [
+                    registry.entities[key]["link"] if key in registry.entities else "left unlinked"
+                    for key in reversed(ev.recent[-self.MAX_PROMPT_RECENT:])
+                ]
+                history += f"; latest first: {', '.join(latest)}"
             lines = [f'[{i}] "{name}" (history: {history})']
             candidates = ev.candidates[:self.MAX_PROMPT_CANDIDATES]
             if candidates:
@@ -574,7 +619,18 @@ class EntityResolver(NoteProcessor):
         """
         names = [m['detected_name'] for m in mentions]
         evidences = [registry.evidence(n, attendees) for n in names]
+        answers = await self._ask_resolutions(registry, transcript, attendees, names, evidences)
+        return self._score_answers(registry, attendees, mentions, answers, evidences)
 
+    async def _ask_resolutions(
+        self,
+        registry: EntityRegistry,
+        transcript: str,
+        attendees: List[str],
+        names: List[str],
+        evidences: List[AliasEvidence],
+    ) -> Dict[int, Dict]:
+        """Ask the AI what each mention refers to. Returns its answers by mention index."""
         prompt = get_prompt("resolve_entities")
         for placeholder, value in [
             ("{user_name}", USER_NAME),
@@ -591,15 +647,26 @@ class EntityResolver(NoteProcessor):
             if response.error and "MAX_TOKENS" not in str(response.error):
                 raise EntityResolutionError(f"AI error in entity resolution: {response.error}")
             try:
-                answers = {
+                return {
                     int(item.get("id", -1)): item
                     for item in self._parse_json(response.content).get("resolutions", [])
                 }
-                break
             except (ValueError, TypeError, AttributeError) as e:
                 if attempt + 1 == self.RESOLUTION_ATTEMPTS:
                     raise EntityResolutionError(f"Could not parse entity resolution response: {e}")
                 logger.warning("Unparseable entity resolution response, retrying: %s", e)
+
+    def _score_answers(
+        self,
+        registry: EntityRegistry,
+        attendees: List[str],
+        mentions: List[Dict[str, str]],
+        answers: Dict[int, Dict],
+        evidences: Optional[List[AliasEvidence]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Turn the AI's answers into links, each with the probability that it is right."""
+        if evidences is None:
+            evidences = [registry.evidence(m['detected_name'], attendees) for m in mentions]
 
         results, dropped = [], []
         for i, (mention, ev) in enumerate(zip(mentions, evidences)):
@@ -630,6 +697,9 @@ class EntityResolver(NoteProcessor):
                 dropped.append(mention['detected_name'])
                 continue
 
+            # Someone the spelling did not suggest is still an existing entity
+            registry.ensure_candidate(ev, link, attendees)
+            key = entity_key(link)
             feats = entity_confidence.features(link, ev, llm_probability)
             confidence = entity_confidence.probability(feats)
             if self._names_attendee(mention['detected_name'], link, attendees):
@@ -640,7 +710,7 @@ class EntityResolver(NoteProcessor):
                 'entity_type': entity_type,
                 'confidence': round(confidence, 3),
                 'llm_probability': llm_probability,
-                'alternatives': [c.link for c in ev.candidates if entity_key(c.link) != entity_key(link)][:3],
+                'alternatives': [c.link for c in ev.candidates if c.key != key][:3],
                 'description': str(answer.get("description") or "").strip(),
                 'features': feats,
             })

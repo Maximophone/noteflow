@@ -179,3 +179,76 @@ class TestTrackedOrganisations:
     def test_missing_list_means_no_orgs(self, tmp_path):
         from processors.notes.entity_registry import load_tracked_orgs
         assert load_tracked_orgs(tmp_path / "missing.md") == {}
+
+
+class TestRecentOutcomes:
+    def _registry(self, tmp_path):
+        links = ["[[Ben Schmidt]]"] * 6 + ["[[Ben Okafor]]"] * 4 + [""]
+        return make_registry(tmp_path, [
+            (f"{i:02d}.md", f"2026-01-{i + 1:02d}", [ent("Ben", link)], []) for i, link in enumerate(links)
+        ])
+
+    def test_keeps_only_the_latest(self, tmp_path):
+        registry = self._registry(tmp_path)
+        assert registry.recent["ben"] == ["ben schmidt"] * 3 + ["ben okafor"] * 4 + [""]
+        assert registry.evidence("Ben").recent == registry.recent["ben"]
+
+    def test_backfill_matches_what_recording_would_have_kept(self, tmp_path):
+        registry = self._registry(tmp_path)
+        expected, registry.recent, registry.version = dict(registry.recent), {}, 1
+        links = ["[[Ben Schmidt]]"] * 6 + ["[[Ben Okafor]]"] * 4 + [""]
+        meetings = [(f"{i:02d}.md", f"2026-01-{i + 1:02d}", [ent("Ben", link)], []) for i, link in enumerate(links)]
+        # A note the registry never learnt from is left out
+        meetings.append(("unknown.md", "2026-02-01", [ent("Ben", "[[Ben Nobody]]")], []))
+        registry.backfill_recent(reversed(meetings))
+        assert registry.recent == expected and registry.version == EntityRegistry.VERSION
+
+    def test_survives_save_and_reload(self, tmp_path):
+        registry = self._registry(tmp_path)
+        registry.save()
+        assert EntityRegistry(registry.path, "[[Maxime Fournes]]").recent == registry.recent
+
+
+class TestVaultNotes:
+    def _registry(self, tmp_path):
+        from processors.notes.entity_registry import vault_entity_notes
+        people = tmp_path / "People"
+        people.mkdir()
+        for name in ["Nora Castell", "Tom Okafor (Lisbon chapter)"]:
+            (people / f"{name}.md").write_text("")
+        registry = make_registry(tmp_path, [("a.md", "2026-01-01", [ent("Tom", "[[Tom (Lisbon chapter)]]")], [])])
+        registry.vault_notes = vault_entity_notes({people: "people"})
+        return registry
+
+    def test_person_never_linked_is_a_candidate(self, tmp_path):
+        ev = self._registry(tmp_path).evidence("Nora")
+        assert [(c.link, c.meetings) for c in ev.candidates] == [("[[Nora Castell]]", 0)]
+
+    def test_placeholder_is_told_apart_from_the_note(self, tmp_path):
+        registry = self._registry(tmp_path)
+        links = {c.link for c in registry.evidence("Tom").candidates}
+        assert links == {"[[Tom (Lisbon chapter)]]", "[[Tom Okafor (Lisbon chapter)]]"}
+        assert "no note" in registry.profile("[[Tom (Lisbon chapter)]]")
+        assert "has a note" in registry.profile("[[Tom Okafor (Lisbon chapter)]]")
+
+    def test_first_time_attendee_is_a_candidate(self, tmp_path):
+        ev = self._registry(tmp_path).evidence("Mira", ["[[Mira Solberg]]"])
+        assert [(c.link, c.is_attendee) for c in ev.candidates] == [("[[Mira Solberg]]", True)]
+
+    def test_chosen_entity_becomes_a_candidate(self, tmp_path):
+        registry = self._registry(tmp_path)
+        ev = registry.evidence("Laura Kessel", ["[[Mira Solberg]]"])
+        assert ev.candidates == []
+        registry.ensure_candidate(ev, "[[Mira Solberg]]", ["[[Mira Solberg]]"])
+        registry.ensure_candidate(ev, "[[Someone Unknown]]", ["[[Mira Solberg]]"])
+        assert [c.link for c in ev.candidates] == ["[[Mira Solberg]]"]
+        assert entity_confidence.answer_kind("[[Mira Solberg]]", ev) == entity_confidence.EXISTING
+        assert entity_confidence.answer_kind("[[Someone Unknown]]", ev) == entity_confidence.NEW
+
+    def test_notes_created_later_are_left_out(self, tmp_path):
+        import time
+        from processors.notes.entity_registry import vault_entity_notes
+        self._registry(tmp_path)
+        assert vault_entity_notes({tmp_path / "People": "people"}, created_before=time.time() - 3600) == {}
+        assert len(vault_entity_notes({tmp_path / "People": "people"}, created_before=time.time() + 3600)) == 2
+

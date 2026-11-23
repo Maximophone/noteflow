@@ -36,24 +36,30 @@ FEATURES = [
     "n_close",            # other candidates that are close spelling matches
 ]
 
-# Fitted by scripts/entity_resolution_eval.py (see module docstring) on 3,002 mentions
-# from 130 meetings replayed on 2026-10-27, 48 of them with Entity Descriptions.
-# Out of fold, answers scored >= 0.95 were right 99.2% of the time, against the
-# user's past answers.
+# Fitted by scripts/entity_resolution_eval.py (see module docstring) on 2,720 mentions
+# from 128 meetings replayed on 2026-11-23, with organisations limited to the tracked
+# ones as in production. Out of fold, answers scored >= 0.95 were right 99.1% of the
+# time, against the user's past answers.
+#
+# Tried in that replay and left out, because none of them changed how many answers
+# clear the threshold or how many of those are wrong: the share of the spelling's
+# latest answers that agree, whether the entity has a vault note, whether another
+# spelling in the same meeting resolved to the same entity, and whether a new note
+# is named by a full name.
 WEIGHTS: Dict[str, float] = {
-    "bias": -0.638,
-    "llm_logit": 1.229,
-    "is_new": -0.475,
-    "is_none": -0.402,
-    "hist_log_total": 0.156,
-    "hist_share": 0.960,
-    "hist_disagrees": -1.279,
-    "is_attendee": 0.187,
-    "similarity": 0.439,
-    "token_match": -0.014,
-    "companion_score": 0.118,
-    "log_meetings": 0.143,
-    "n_close": -0.464,
+    "bias": -0.572,
+    "llm_logit": 1.417,
+    "is_new": -0.930,
+    "is_none": -0.058,
+    "hist_log_total": 0.012,
+    "hist_share": 0.746,
+    "hist_disagrees": -0.720,
+    "is_attendee": 0.034,
+    "similarity": 0.483,
+    "token_match": 0.238,
+    "companion_score": -0.032,
+    "log_meetings": 0.149,
+    "n_close": -0.236,
 }
 
 

@@ -25,6 +25,10 @@ def mock_resolver(mock_ai, tmp_path):
         resolver.registry_path = tmp_path / "entity_registry.json"
         resolver.tracked_orgs_path = tmp_path / "Tracked Organisations.md"
         resolver.tracked_orgs_path.write_text("- [[Pause IA]]\n")
+        people = tmp_path / "vault" / "People"
+        people.mkdir()
+        resolver.vault_note_folders = {people: "people"}
+        resolver._vault_notes_cache.clear()
         yield resolver
 
 class TestEntityReferenceParsing:
@@ -413,3 +417,57 @@ class TestUntrackedOrganisations:
             [{"detected_name": "Bugle"}, {"detected_name": "Posia"}, {"detected_name": "Nora"}],
         )
         assert [r["resolved_link"] for r in results] == ["[[Pause IA]]", "[[Nora Castell]]"]
+
+
+class TestKnownEntities:
+    """People the registry has not met yet, and what the meeting itself shows."""
+
+    @staticmethod
+    def _reply(*items):
+        import json
+        return MagicMock(error=None, content=json.dumps({"resolutions": [
+            {"id": i, "choice": choice, "new_link": "", "entity_type": "people", "probability": p}
+            for i, (choice, p) in enumerate(items)
+        ]}))
+
+    async def test_garbled_attendee_is_an_existing_entity(self, mock_resolver):
+        """A first-time attendee has no history, but is not a new entity either."""
+        registry = mock_resolver._load_registry()
+        mock_resolver.ai_model = MagicMock()
+        mock_resolver.ai_model.message.return_value = self._reply(("[[Nora Castell]]", 0.9))
+        results = await mock_resolver._resolve_mentions(
+            registry, "Please welcome Laura Kessel.", ["[[Nora Castell]]"], [{"detected_name": "Laura Kessel"}]
+        )
+        assert results[0]["features"]["is_new"] == 0.0
+        assert results[0]["features"]["is_attendee"] == 1.0
+
+    async def test_person_with_a_vault_note_is_offered(self, mock_resolver):
+        (next(iter(mock_resolver.vault_note_folders)) / "Nora Castell.md").write_text("# Nora")
+        registry = mock_resolver._load_registry()
+        ev = registry.evidence("Nora")
+        assert [c.link for c in ev.candidates] == ["[[Nora Castell]]"]
+        assert "has a note, never linked in a meeting" in mock_resolver._format_mentions(registry, ["Nora"], [ev])
+
+    def test_history_shows_latest_answers_when_they_differ(self, mock_resolver):
+        registry = mock_resolver._load_registry()
+        for i, link in enumerate(["[[Ben Schmidt]]", "[[Ben Schmidt]]", "[[Ben Okafor]]"]):
+            registry.record_meeting(f"{i}.md", f"2026-01-0{i + 1}", [
+                {"detected_name": "Ben", "resolved_link": link, "entity_type": "people"},
+            ])
+        text = mock_resolver._format_mentions(registry, ["Ben"], [registry.evidence("Ben")])
+        assert "[[Ben Schmidt]] x2, [[Ben Okafor]] x1; latest first: [[Ben Okafor]], [[Ben Schmidt]]" in text
+
+    def test_old_registry_is_upgraded_from_past_notes(self, mock_resolver):
+        import json
+        (mock_resolver.input_dir / "a.md").write_text(
+            "---\ndate: '2026-01-01'\nresolved_entities:\n- detected_name: Ben\n"
+            "  resolved_link: '[[Ben Okafor]]'\n  entity_type: people\n---\ntext\n"
+        )
+        with patch("processors.notes.entity_resolver.PATHS") as mock_paths:
+            mock_paths.transcriptions = mock_paths.email_digests = mock_resolver.input_dir
+            registry = mock_resolver._build_registry()
+            data = {"version": 1, "entities": registry.entities, "rejected": {}, "processed": registry.processed}
+            mock_resolver.registry_path.write_text(json.dumps(data))
+            upgraded = mock_resolver._load_registry()
+        assert upgraded.recent == {"ben": ["ben okafor"]}
+        assert json.loads(mock_resolver.registry_path.read_text())["version"] == 2

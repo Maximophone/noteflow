@@ -6,8 +6,8 @@ The user is {user_name}. They attend every meeting.
 {attendees}
 
 **Mentions to resolve.** Each mention lists what we know from past meetings:
-- "history" is how the exact same spelling was resolved before.
-- "candidates" are existing notes it could refer to, with how they were heard before and who they usually appear with.
+- "history" is how the exact same spelling was resolved before, counted over all past meetings. When the answers differ, "latest first" lists the most recent ones: who a first name refers to changes over time, so the recent answers matter more than the totals.
+- "candidates" are existing notes it could refer to, with how they were heard before and who they usually appear with. "has a note" means the vault has a page for them. A candidate with "no note" whose name closely resembles one that has a note ("[[Tom (Lisbon chapter)]]" next to "[[Tom Lindqvist (Lisbon chapter)]]") is usually an earlier placeholder for the same person: choose the one with the note. "never linked in a meeting" is someone who has a page but has not come up in a meeting before.
 
 {mentions}
 
@@ -15,7 +15,7 @@ The user is {user_name}. They attend every meeting.
 {transcript}
 
 **For each mention, decide what it refers to:**
-- An existing candidate: give its exact wikilink. Short forms and nicknames count: "Tom Lindqvist" is [[Thomas Lindqvist]] if that note exists. A new note for someone who already has one is a mistake.
+- An existing candidate or attendee: give its exact wikilink. Short forms and nicknames count: "Tom Lindqvist" is [[Thomas Lindqvist]] if that note exists. A new note for someone who already has one is a mistake. Speech recognition garbles the names of the attendees too, sometimes beyond recognition: when someone is introduced, addressed or thanked and then speaks, the name is theirs however it is spelled.
 - NEW: a specific person (or organisation) with no existing note. Give the wikilink to create, with the name spelled correctly if the transcript makes it clear (e.g. "[[Elias Brandt]]"). If only a first name is known, disambiguate it from the context as "[[Firstname (Organisation or role)]]", e.g. "[[Clara (Lisbon chapter)]]".
 - NONE: only when the mention is clearly not a specific person or organisation (a generic word, a mis-detection), or a first name with no plausible candidate and nothing in the context to identify them by.
 

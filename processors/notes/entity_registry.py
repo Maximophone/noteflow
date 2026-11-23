@@ -9,6 +9,9 @@ from the user's past resolutions:
 - how many meetings it appeared in and when it was last seen
 - a one-line description
 
+It also keeps the latest outcomes of every spelling, because who "Ben" is changes
+over the months and the all-time counts are slow to follow.
+
 Aliases the user rejected (left with no link) are counted too, so a word that is
 usually a false detection is recognised as such.
 
@@ -19,6 +22,7 @@ of past transcripts.
 """
 
 import difflib
+import itertools
 import json
 import os
 import re
@@ -82,6 +86,8 @@ class AliasEvidence:
     total: int = 0                # times this alias was resolved, any outcome
     rejected: int = 0             # times the user left it unlinked
     candidates: List[Candidate] = field(default_factory=list)
+    # Entity keys this alias last resolved to, oldest first; '' for left unlinked
+    recent: List[str] = field(default_factory=list)
 
     def history_top(self) -> Optional[Candidate]:
         """The entity this exact alias resolved to most often, if any."""
@@ -94,7 +100,9 @@ class AliasEvidence:
 class EntityRegistry:
     """JSON-backed store of entity profiles, alias statistics and co-occurrences."""
 
-    VERSION = 1
+    VERSION = 2
+    # Latest outcomes kept per alias
+    RECENT_KEPT = 8
     # Companions kept per entity; the rest add little and bloat the file
     MAX_COMPANIONS = 40
     # Similarity below which an alias is not considered a fuzzy match
@@ -116,6 +124,12 @@ class EntityRegistry:
         # Organisations the user wants linked (Tracked Organisations.md), by key.
         # None means no restriction; the resolver always sets it.
         self.tracked_orgs: Optional[Dict[str, str]] = None
+        # Notes in the vault's People and Company folders (see vault_entity_notes),
+        # by key. None means the vault was not scanned.
+        self.vault_notes: Optional[Dict[str, Tuple[str, str]]] = None
+        self.recent: Dict[str, List[str]] = {}
+        # Version of the file that was loaded; older ones lack `recent`
+        self.version = self.VERSION
         self._alias_index: Optional[Dict[str, Dict[str, int]]] = None
         self.load()
 
@@ -132,6 +146,8 @@ class EntityRegistry:
         self.entities = data.get("entities", {})
         self.rejected = data.get("rejected", {})
         self.processed = data.get("processed", {})
+        self.recent = data.get("recent", {})
+        self.version = data.get("version", 1)
         self._alias_index = None
 
     def save(self) -> None:
@@ -140,6 +156,7 @@ class EntityRegistry:
             "entities": self.entities,
             "rejected": self.rejected,
             "processed": self.processed,
+            "recent": self.recent,
         }
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
@@ -174,6 +191,7 @@ class EntityRegistry:
                 continue
             link = item.get("resolved_link") or ""
             key = entity_key(link)
+            self._remember(alias, key)
             if not key:
                 self.rejected[alias] = self.rejected.get(alias, 0) + 1
                 continue
@@ -198,6 +216,27 @@ class EntityRegistry:
 
         self._alias_index = None
         return True
+
+    def _remember(self, alias: str, key: str) -> None:
+        outcomes = self.recent.setdefault(alias, [])
+        outcomes.append(key)
+        del outcomes[:-self.RECENT_KEPT]
+
+    def backfill_recent(self, meetings: Iterable[Tuple[str, str, List[Dict], List[str]]]) -> None:
+        """Fill `recent` from past resolutions, for a registry saved before it existed.
+
+        Only the notes the registry has learnt from count, so `recent` agrees with
+        the alias counts.
+        """
+        self.recent = {}
+        for filename, _, resolved, _ in sorted(meetings, key=lambda m: (str(m[1]), m[0])):
+            if filename not in self.processed:
+                continue
+            for item in resolved:
+                alias = normalize_alias(item.get("detected_name", ""))
+                if alias:
+                    self._remember(alias, entity_key(item.get("resolved_link") or ""))
+        self.version = self.VERSION
 
     def _entity(self, key: str, link: str, entity_type: str) -> Dict:
         entity = self.entities.get(key)
@@ -229,24 +268,48 @@ class EntityRegistry:
             self._alias_index = index
         return self._alias_index
 
+    def _unregistered(self, attendees: Iterable[str] = ()) -> Dict[str, Tuple[str, str]]:
+        """Entities known from outside the registry: key -> (link, type).
+
+        People with a note in the vault, tracked organisations and this meeting's
+        attendees can all be meant before any meeting has linked them.
+        """
+        known: Dict[str, Tuple[str, str]] = {
+            key: note for key, note in (self.vault_notes or {}).items() if note[1] == "people"
+        }
+        known.update((key, (link, "org")) for key, link in (self.tracked_orgs or {}).items())
+        for link in attendees:
+            if entity_key(link):
+                known[entity_key(link)] = (link, "people")
+        return {key: value for key, value in known.items() if key not in self.entities}
+
+    def has_note(self, key: str) -> bool:
+        return bool(self.vault_notes) and key in self.vault_notes
+
     def evidence(self, detected_name: str, attendees: Iterable[str] = ()) -> AliasEvidence:
         """Collect the candidate entities for a mention and the evidence for each."""
         alias = normalize_alias(detected_name)
         index = self._index()
         attendee_keys = {entity_key(a) for a in attendees} - {""}
-        others = attendee_keys - {self.user_key}
+        unregistered = self._unregistered(attendees)
 
         exact = index.get(alias, {})
         rejected = self.rejected.get(alias, 0)
-        ev = AliasEvidence(alias=alias, total=sum(exact.values()) + rejected, rejected=rejected)
+        ev = AliasEvidence(
+            alias=alias, total=sum(exact.values()) + rejected, rejected=rejected,
+            recent=list(self.recent.get(alias, [])),
+        )
 
         # Fuzzy matches on every known alias, which is what catches transcription
         # errors like "Ani" for Annie
         scores: Dict[str, float] = {k: 1.0 for k in exact}
+        if alias in unregistered:
+            scores[alias] = 1.0
         mention_tokens = set(alias.split())
         matcher = difflib.SequenceMatcher(autojunk=False)
         matcher.set_seq2(alias)
-        for known, keys in index.items():
+        names = itertools.chain(index.items(), ((key, (key,)) for key in unregistered))
+        for known, keys in names:
             if known == alias:
                 continue
             matcher.set_seq1(known)
@@ -264,34 +327,70 @@ class EntityRegistry:
         # for Esra), while unrelated words can reach 0.55 against one part of
         # a name ("Google" against Cooke)
         for key in attendee_keys:
-            if key in self.entities and key not in scores:
+            if key not in scores:
                 sim = max([self._similarity(alias, key)] + [self._similarity(alias, t) for t in key.split()])
                 if sim >= self.MIN_ATTENDEE_SIMILARITY:
                     scores[key] = sim
 
+        # Equally close names are common ("Jonathan" against every Jonathan):
+        # the established ones go first
         ranked = sorted(
             scores.items(),
-            key=lambda kv: (exact.get(kv[0], 0), kv[0] in attendee_keys, kv[1]),
+            key=lambda kv: (
+                exact.get(kv[0], 0), kv[0] in attendee_keys, round(kv[1], 2),
+                self.entities.get(kv[0], {}).get("meetings", 0),
+            ),
             reverse=True,
         )[:self.MAX_CANDIDATES]
 
         for key, sim in ranked:
-            entity = self.entities.get(key)
-            if not entity or not self.is_tracked(key):
-                continue
-            companions = entity.get("companions", {})
-            ev.candidates.append(Candidate(
-                key=key,
-                link=entity["link"],
-                entity_type=entity["type"],
-                alias_count=exact.get(key, 0),
-                similarity=max(sim, self._similarity(alias, key)),
-                token_match=bool(mention_tokens) and mention_tokens <= set(key.split()),
-                is_attendee=key in attendee_keys,
-                companion_score=(sum(1 for o in others if o in companions) / len(others)) if others else 0.0,
-                meetings=entity.get("meetings", 0),
-            ))
+            candidate = self._candidate(key, alias, attendee_keys, unregistered, exact.get(key, 0), sim)
+            if candidate:
+                ev.candidates.append(candidate)
         return ev
+
+    def _candidate(
+        self, key: str, alias: str, attendee_keys: set, unregistered: Dict[str, Tuple[str, str]],
+        alias_count: int = 0, similarity: float = 0.0,
+    ) -> Optional[Candidate]:
+        entity = self.entities.get(key)
+        if entity:
+            link, entity_type = entity["link"], entity["type"]
+        elif key in unregistered:
+            link, entity_type = unregistered[key]
+            entity = {}
+        else:
+            return None
+        if not self.is_tracked(key):
+            return None
+        companions = entity.get("companions", {})
+        others = attendee_keys - {self.user_key}
+        mention_tokens = set(alias.split())
+        return Candidate(
+            key=key,
+            link=link,
+            entity_type=entity_type,
+            alias_count=alias_count,
+            similarity=max(similarity, self._similarity(alias, key)),
+            token_match=bool(mention_tokens) and mention_tokens <= set(key.split()),
+            is_attendee=key in attendee_keys,
+            companion_score=(sum(1 for o in others if o in companions) / len(others)) if others else 0.0,
+            meetings=entity.get("meetings", 0),
+        )
+
+    def ensure_candidate(self, ev: AliasEvidence, link: str, attendees: Iterable[str] = ()) -> None:
+        """Add the entity `link` to the candidates of `ev` if it is known but was not offered.
+
+        The AI can pick someone the spelling alone did not suggest (a badly garbled
+        attendee, say). That is still an existing entity, not a new one.
+        """
+        key = entity_key(link)
+        if not key or any(c.key == key for c in ev.candidates):
+            return
+        attendee_keys = {entity_key(a) for a in attendees} - {""}
+        candidate = self._candidate(key, ev.alias, attendee_keys, self._unregistered(attendees))
+        if candidate:
+            ev.candidates.append(candidate)
 
     @staticmethod
     def _similarity(a: str, b: str) -> float:
@@ -303,12 +402,22 @@ class EntityRegistry:
     def profile(self, link: str, max_aliases: int = 6, max_companions: int = 5) -> str:
         """One-line description of an entity for the AI prompt."""
         entity = self.lookup(link)
+        key = entity_key(link)
         if not entity:
-            return f"{link} (new)"
+            if not self.has_note(key):
+                return f"{link} (new)"
+            # In the vault, but no meeting has linked it yet
+            parts = [f"{self.vault_notes[key][0]} ({self.vault_notes[key][1]}, has a note, never linked in a meeting)"]
+            if self.curated.get(key):
+                parts.append(self.curated[key])
+            return " — ".join(parts)
         aliases = sorted(entity["aliases"].items(), key=lambda kv: -kv[1])[:max_aliases]
         companions = sorted(entity.get("companions", {}).items(), key=lambda kv: -kv[1])[:max_companions]
-        parts = [f"{entity['link']} ({entity['type']}, {entity.get('meetings', 0)} meetings, last {entity.get('last_seen') or '?'})"]
-        description = self.curated.get(entity_key(link)) or entity.get("description")
+        note = ""
+        if self.vault_notes is not None:
+            note = ", has a note" if self.has_note(key) else ", no note"
+        parts = [f"{entity['link']} ({entity['type']}, {entity.get('meetings', 0)} meetings, last {entity.get('last_seen') or '?'}{note})"]
+        description = self.curated.get(key) or entity.get("description")
         if description:
             parts.append(description)
         if aliases:
@@ -361,8 +470,11 @@ class EntityRegistry:
         registry.path = path
         registry.user_key = entity_key(user_link)
         registry.entities, registry.rejected, registry.processed = {}, {}, {}
+        registry.recent = {}
+        registry.version = cls.VERSION
         registry.curated = {}
         registry.tracked_orgs = None
+        registry.vault_notes = None
         registry._alias_index = None
         for filename, meeting_date, resolved, attendees in sorted(meetings, key=lambda m: (str(m[1]), m[0])):
             registry.record_meeting(filename, meeting_date, resolved, attendees)
@@ -434,3 +546,30 @@ def load_tracked_orgs(path: Path) -> Dict[str, str]:
         return {}
     links = re.findall(r"\[\[[^\]]+\]\]", path.read_text(encoding="utf-8"))
     return {entity_key(link): link for link in links if entity_key(link)}
+
+
+# ===== Vault notes =====
+
+def vault_entity_notes(folders: Dict[Path, str], created_before: Optional[float] = None) -> Dict[str, Tuple[str, str]]:
+    """Entity key -> (link, type) for every note in the given vault folders.
+
+    Args:
+        folders: folder -> the entity type of its notes, e.g. {vault / "People": "people"}
+        created_before: only notes created before this timestamp, to see the
+            vault as it was at the time of a past meeting
+    """
+    notes: Dict[str, Tuple[str, str]] = {}
+    for folder, entity_type in folders.items():
+        for root, dirs, files in os.walk(folder):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for name in files:
+                if not name.endswith(".md"):
+                    continue
+                if created_before is not None:
+                    stat = os.stat(os.path.join(root, name))
+                    if getattr(stat, "st_birthtime", stat.st_mtime) >= created_before:
+                        continue
+                key = normalize_alias(name[:-3])
+                if key:
+                    notes.setdefault(key, (f"[[{name[:-3]}]]", entity_type))
+    return notes

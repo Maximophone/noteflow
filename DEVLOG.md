@@ -4,6 +4,91 @@ A running log of technical discoveries, design decisions, and implementation not
 
 ---
 
+## 2026-11-23: Entity Resolution After A Month Of Real Answers
+
+### Problem
+Six transcripts were waiting at entity resolution with 23 questions between them. The
+question was whether the October design (below) could ask less, and where it was wrong.
+
+### How the October design did
+Since 2026-10-27 `resolved_entities` keeps what was suggested and how sure the resolver
+was, so the forms the user filled in are a direct test. Over 37 meetings and 837 entities:
+
+- 679 (81%) were auto-accepted and 2 of those were changed, both "Anthropic" linked to
+  an article note that the history had 74 times.
+- 158 were shown for review (4.3 per meeting) and 51 of those were changed.
+
+Of the 51 corrections, 12 were on organisations that the tracked list now drops. The
+list was merged on 11-10 but the service only picked it up on 11-23 (the first "Ignored
+untracked organisations" log line), so that cause is already gone. Five were "Lizzie":
+her note was renamed in Obsidian, which rewrites the links in the transcripts but not
+`entity_registry.json`, so the old name kept being suggested. The rest were first names,
+garbled names and people new to the vault.
+
+### What changed
+- **Entities known outside the registry are candidates**: notes in the vault's `People`
+  folder, tracked organisations never linked before, and the meeting's attendees. Before,
+  a speaker at their first meeting was not a candidate, and when the AI picked them for a
+  garbled spelling the answer counted as a *new* entity, which caps its confidence near
+  0.73. `ensure_candidate` now counts any known entity the AI picks as an existing one.
+- **The prompt says which candidates have a note**, and that a note-less candidate whose
+  name resembles one with a note is usually an earlier placeholder for the same person.
+  It also lists a spelling's latest answers when its history is split, and says that
+  attendees' names get garbled too.
+- **Registry version 2** keeps each spelling's latest answers (`recent`). A version 1
+  file is upgraded on load by reading past notes. If the old code saves the file again
+  it drops `recent`, and the next load restores it.
+- **Weights refitted** on the replay described next.
+
+### Measuring it
+`scripts/entity_resolution_eval.py` now caches only the AI's answers and works out the
+evidence again on each run, so a feature can be tried with `--fit-only` for free. It also
+rewinds the vault (a note exists only if created before the day of the meeting), limits
+organisations to the tracked list as production does, withholds `Entity Descriptions.md`
+from meetings held before it was written, and replays every meeting since 10-27 plus a
+random sample of earlier ones.
+
+To separate real change from run-to-run variation, the resolver on `main` was replayed
+on 82 of the same meetings (1,676 mentions):
+
+| | main | this change |
+|---|---|---|
+| answers matching the user's | 90.3% | 90.8% |
+| shown for review | 410 | 348 |
+| auto-accepted but different from the user's answer | 12 | 12 |
+
+The accuracy difference is not significant (23 answers only the old one got right, 32
+only the new one, p = 0.28). The 15% drop in review entries at the same number of misses
+is mostly the refit: the October weights were fitted with all 546 organisations in play,
+and for people and tracked organisations they were under-confident between 0.90 and 0.95,
+where answers turned out 97% right. On the 37 meetings since 10-27 the drop is 135 to 95.
+On the six waiting transcripts it is 23 to 19: the garbled spellings of two first-time
+speakers now clear the threshold, the rest is real doubt.
+
+### What did not work
+- Four extra inputs to the confidence model: the share of a spelling's latest answers
+  that agree, whether the entity has a note, whether another spelling in the meeting got
+  the same answer, and whether a new note is a full name. Out of fold, none changed how
+  many answers clear 0.95 or how many of those are wrong. They were removed. The third
+  even came out negative: a garbled name resolved to someone prominent in the meeting
+  is no safer than any other.
+- Listing the latest answers did not make the AI surer about recurring first names (mean
+  stated probability 0.883 before, 0.887 after). It stays because it is how a correction
+  reaches the next meeting's prompt, but there is no measured gain.
+- A mechanism to follow renamed notes was not built: of 779 People notes only one (Lizzie)
+  has an old name still in the registry.
+
+### Caveats
+- The replay cannot reproduce a stale registry: it rebuilds the registry from transcripts
+  whose links Obsidian has already rewritten. The Lizzie fix was checked on the live
+  registry instead (three runs, all chose the renamed note).
+- "Different from the user's answer" overstates errors. Of the 7 on recent meetings, 4
+  are Lizzie rows where the history holds the old name.
+- Products the history typed as people (ChatGPT, Claude Code, Twitch, Bluesky) bypass
+  the tracked list, which only filters organisations, and are still auto-linked.
+
+---
+
 ## 2026-10-27: Entity Resolution Gets Calibrated Confidence
 
 ### Problem
