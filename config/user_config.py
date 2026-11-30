@@ -17,6 +17,13 @@ USER_ORGANIZATION = "Pause IA"
 # property on this People note.
 NOTION_TRANSCRIPT_OWNER = f"[[{USER_NAME}]]"
 
+# Recurring meetings with a step of their own (see processors/common/meeting_series.py).
+# Key: the value of a note's `meeting_series` property. Values: the recording
+# names that mean this meeting, as typed after the date ("2026-11-30-executive-team").
+MEETING_SERIES = {
+    "executive-team": ["executive-team"],
+}
+
 # Todoist
 # The project and section for each task are chosen by the AI from whatever projects
 # exist at the time, so new projects are picked up with no config change. Tasks that

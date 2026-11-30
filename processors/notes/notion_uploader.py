@@ -52,16 +52,14 @@ push: that is a broken mapping, not an outsider.
 import asyncio
 import os
 import re
-import time
 import traceback
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import yaml
-
 from .base import NoteProcessor
 from .entity_resolver import EntityResolver
+from ..common.notion_people import AccessError, NotionPeople, display_name, person_name
 from ..common.notion_push import ACCESS_KEY, PUSH_KEY
 from ..common.frontmatter import (
     parse_frontmatter_from_content,
@@ -74,9 +72,6 @@ from config.user_config import NOTION_TRANSCRIPT_OWNER
 from integrations.notion_integration import NotionClient
 
 logger = setup_logger(__name__)
-
-# On a person's note in People/: the address of their Notion account.
-PERSON_EMAIL_KEY = "notion_email"
 
 # Written back once the push succeeds.
 URL_KEY = "notion_transcript_url"
@@ -91,10 +86,6 @@ SPEAKERS_KEYWORD = "speakers"
 TITLE_PROPERTY = "Name"
 DATE_PROPERTY = "Date"
 PARTICIPANTS_PROPERTY = "Participants (Can View and Edit)"
-
-# How long the scan of every visible page for guest accounts is reused. It
-# is slow (thousands of pages), and a blocked note retries every cycle.
-GUEST_SCAN_TTL_SECONDS = 15 * 60
 
 # The API rejects any single text run over 2000 characters.
 MAX_TEXT_RUN = 2000
@@ -111,21 +102,34 @@ _WIKILINK = re.compile(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]")
 _SPEAKER_LINE = re.compile(r"^([^:\n]{1,80}):\s*$")
 
 
-class AccessError(Exception):
-    """The access list cannot be turned into Notion users with certainty."""
-
-
 def extract_transcript(body: str) -> str:
     """The note body reduced to the spoken transcript.
 
     Drops the pipeline's forms and summaries, and turns wikilinks back into
-    plain names: they would be dead links in Notion.
+    plain names: they would be dead links in Notion. A linked person is
+    written as they are called, without the qualifier their note's title
+    may carry ("Sam Hill (met at EAG)"); that is private filing, and the
+    people it describes are among the readers. Speaker labels carry the same
+    titles, and lose the qualifier too.
     """
     text = _GENERATED_BLOCK.sub("", body)
     text = _HTML_COMMENT.sub("", text)
-    text = _WIKILINK.sub(lambda m: (m.group(2) or m.group(1).split("/")[-1]).strip(), text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
+    text = _WIKILINK.sub(lambda m: (m.group(2) or display_name(m.group(1).split("/")[-1])).strip(), text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return "\n\n".join(_plain_speaker_label(turn) for turn in text.split("\n\n"))
+
+
+def _plain_speaker_label(turn: str) -> str:
+    """A speaker turn with "Sam Hill (met at EAG):" on its first line reduced to "Sam Hill:".
+
+    Only the line that opens a turn: a bracket before a colon further down
+    is something that was said.
+    """
+    first, _, rest = turn.partition("\n")
+    label = _SPEAKER_LINE.match(first)
+    if not label or not rest:
+        return turn
+    return f"{display_name(label.group(1))}:\n{rest}"
 
 
 def parse_access_list(value: Any) -> Tuple[List[str], bool]:
@@ -189,17 +193,6 @@ def speaker_names(frontmatter: Dict) -> List[str]:
     return names
 
 
-def person_name(entry: str) -> str:
-    """'[[People/Irina Tavera|Irina]]' -> 'Irina Tavera'. Bare names pass through."""
-    entry = entry.strip()
-    match = _WIKILINK.fullmatch(entry)
-    if match:
-        entry = match.group(1)
-    elif "[" in entry or "]" in entry:
-        return ""
-    return entry.split("/")[-1].strip()
-
-
 def transcript_blocks(transcript: str) -> List[Dict[str, Any]]:
     """One paragraph per speaker turn, the speaker's name in bold."""
     blocks = []
@@ -242,15 +235,6 @@ def _chunks(text: str, size: int) -> List[str]:
     return pieces
 
 
-def _index_by_email(users: List[Dict]) -> Dict[str, Dict[str, Dict]]:
-    """email (lowercased) -> {user id: user}. Two ids under one email would be ambiguous."""
-    index: Dict[str, Dict[str, Dict]] = {}
-    for user in users:
-        if user.get("email") and user.get("id"):
-            index.setdefault(user["email"].strip().lower(), {})[user["id"]] = user
-    return index
-
-
 class NotionUploadProcessor(NoteProcessor):
     """Pushes a meeting transcript to Notion, shared only with the people the note names."""
     stage_name = "notion_transcript_pushed"
@@ -260,9 +244,9 @@ class NotionUploadProcessor(NoteProcessor):
                  notion: Optional[NotionClient] = None):
         super().__init__(input_dir)
         self.database_url = database_url
-        self.people_dir = people_dir or PATHS.people_path
         self._notion = notion
-        self._guest_scan: Optional[Tuple[float, List[Dict]]] = None
+        # Shared with the stages that @mention people, so guests are scanned for once.
+        self.people = NotionPeople(lambda: self.notion, people_dir or PATHS.people_path)
 
     @property
     def notion(self) -> NotionClient:
@@ -299,7 +283,7 @@ class NotionUploadProcessor(NoteProcessor):
         required = [person_name(NOTION_TRANSCRIPT_OWNER)]
         required += [n for n in named if n not in required]
         optional = [n for n in speaker_names(frontmatter) if n not in required] if with_speakers else []
-        names, user_ids, left_out = await self._resolve_people(required, optional)
+        names, user_ids, left_out = await self.people.resolve(required, optional)
 
         logger.info("Pushing transcript %s to Notion, shared with: %s", filename, ", ".join(names))
         # Dozens of blocking requests: off the event loop, which every other stage shares.
@@ -345,83 +329,6 @@ class NotionUploadProcessor(NoteProcessor):
                 logger.warning("Trashing leftover Notion page %s from an earlier attempt at %s",
                                page["id"], title)
                 self.notion.trash_page(page["id"])
-
-    async def _resolve_people(self, required: List[str],
-                              optional: List[str]) -> Tuple[List[str], List[str], List[str]]:
-        """Notion user ids for these names, through their People notes.
-
-        Returns the names shared with, their user ids, and the optional names
-        left out. A required name that cannot be resolved stops the push; an
-        optional one (a speaker) is left out only when it has no mapping at
-        all. Every problem found is reported at once.
-        """
-        emails: Dict[str, str] = {}
-        names, ids, left_out, problems = [], [], [], []
-        for name in required + optional:
-            is_optional = name in optional
-            email = self._person_email(name, [] if is_optional else problems)
-            if email is not None:
-                emails[name] = email
-            elif is_optional:
-                left_out.append(name)
-
-        directory = _index_by_email(await asyncio.to_thread(self.notion.list_people))
-        if not directory:
-            raise AccessError(
-                "Notion returned no user emails; the integration needs the "
-                "'Read user information including email addresses' capability"
-            )
-        if any(e.lower() not in directory for e in emails.values()):
-            for email, users in _index_by_email(await self._guests()).items():
-                directory.setdefault(email, {}).update(users)
-
-        for name, email in emails.items():
-            matches = list(directory.get(email.lower(), {}))
-            if len(matches) != 1:
-                hint = (" -- if they are a guest, put them in a people column on any "
-                        "page the integration can see, so it can find their account "
-                        "(new accounts are picked up within 15 minutes)"
-                        if not matches else "")
-                problems.append(
-                    f"[[{name}]]: {PERSON_EMAIL_KEY} {email} matches "
-                    f"{len(matches)} Notion users, expected exactly 1{hint}"
-                )
-                continue
-            if matches[0] not in ids:
-                names.append(name)
-                ids.append(matches[0])
-
-        if problems:
-            raise AccessError("Not pushed to Notion. " + "; ".join(problems))
-        if left_out:
-            logger.info("Speakers left out of the Notion share (no notion_email): %s", ", ".join(left_out))
-        return names, ids, left_out
-
-    async def _guests(self) -> List[Dict]:
-        """Accounts seen in visible pages' people columns, from a recent scan if there is one."""
-        if self._guest_scan and time.monotonic() - self._guest_scan[0] < GUEST_SCAN_TTL_SECONDS:
-            return self._guest_scan[1]
-        logger.info("Scanning visible Notion pages for guest accounts")
-        # Off the event loop: it is thousands of pages, and every other stage waits on this loop.
-        users = await asyncio.to_thread(self.notion.list_people_seen_in_pages)
-        self._guest_scan = (time.monotonic(), users)
-        return users
-
-    def _person_email(self, name: str, problems: List[str]) -> Optional[str]:
-        person_file = self.people_dir / f"{name}.md"
-        if not person_file.is_file():
-            problems.append(f"[[{name}]] has no note in {self.people_dir.name}/")
-            return None
-        try:
-            person_fm = parse_frontmatter_from_content(person_file.read_text(encoding="utf-8")) or {}
-        except (OSError, yaml.YAMLError) as e:
-            problems.append(f"[[{name}]]: could not read note ({e})")
-            return None
-        email = person_fm.get(PERSON_EMAIL_KEY)
-        if not isinstance(email, str) or "@" not in email:
-            problems.append(f"[[{name}]] has no '{PERSON_EMAIL_KEY}' property")
-            return None
-        return email.strip()
 
     @staticmethod
     def _check_schema(schema: Dict) -> None:

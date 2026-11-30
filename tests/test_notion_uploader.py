@@ -389,6 +389,18 @@ class TestTranscript:
         assert "Joseph Miller:\nHappy to be here." in text
         assert "[[" not in text
 
+    def test_people_are_named_without_their_notes_qualifier(self):
+        text = extract_transcript(
+            "[[Sam Hill (met at EAG)]] (PauseAI):\n"
+            "I spoke to [[Lizzie Francis (Comms Team)]] and [[Irina Tavera]].\n\n"
+            "Lizzie Francis (Comms Team):\n"
+            "He said (roughly):\nfine, with [[Mel (friend of N)|Mel]].\n"
+        )
+        assert text == (
+            "Sam Hill:\nI spoke to Lizzie Francis and Irina Tavera.\n\n"
+            "Lizzie Francis:\nHe said (roughly):\nfine, with Mel."
+        )
+
     def test_one_paragraph_per_turn_with_bold_speaker(self):
         blocks = transcript_blocks("Maxime Fournes:\nHello.\n\nIrina Tavera:\nHi.")
         assert len(blocks) == 2

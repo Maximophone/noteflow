@@ -77,3 +77,18 @@ class TestTranscriptClassifier:
         
         # AI should not have been called
         assert len(mock_ai.call_log) == 0
+
+    @pytest.mark.asyncio
+    async def test_meeting_named_after_a_series_is_marked(self, transcriptions_dir, mock_ai):
+        """A recording named after a recurring meeting gets that meeting's series."""
+        source = copy_fixture("transcripts/meeting_transcribed.md", transcriptions_dir)
+        named = source.rename(transcriptions_dir / "2026-11-30-executive-team.md")
+        other = copy_fixture("transcripts/meeting_transcribed.md", transcriptions_dir)
+        mock_ai.add_response("project timeline", "meeting")
+
+        processor = TranscriptClassifier(input_dir=transcriptions_dir)
+        await processor.process_file(named.name)
+        await processor.process_file(other.name)
+
+        assert "meeting_series: executive-team" in named.read_text(encoding='utf-8')
+        assert "meeting_series" not in other.read_text(encoding='utf-8')

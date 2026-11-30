@@ -4,6 +4,61 @@ A running log of technical discoveries, design decisions, and implementation not
 
 ---
 
+## 2026-11-30: A Step Of Its Own For The Executive Team Meeting
+
+### Problem
+The executive team keeps one running Notion page, with an entry per meeting that
+Nathaniel sets up beforehand (date heading, agenda, each person's name over a
+placeholder bullet). The AI notes were being pasted into it by hand. This is the
+first pipeline step that exists for one kind of meeting only, and the first that
+writes into a document other people are editing.
+
+### Decisions
+- **`meeting_series` in the frontmatter, set from the recording's name.** Not from
+  the content: a 1:1 mistaken for the executive meeting would be published to the
+  executive team. The whole title has to match, so "executive-team-debrief" is not it.
+- **One processor per bespoke destination, no recipe framework.** With one example,
+  what generalises is the plumbing: finding a dated section, inserting blocks at a
+  position, name to Notion account. That lives in `NotionClient` and `NotionPeople`.
+  The processor holds only its prompt and its layout. A second series is the time
+  to look for a base class.
+- **It runs after the transcript push**, which gives it the link and makes the
+  existing `notion_push` tick the consent for both.
+- **Its own prompt, from the transcript and the entry's agenda.** The vault summary
+  is written with People notes and the monthly index as context. That is private
+  material and must not shape something the team reads.
+- **Additive, with a marker.** The page has no notion of "mine": blocks can't be
+  tagged. So the stage never edits a block, only inserts after what is there and
+  deletes placeholders, and the *Transcript:* line (inserted last) says the entry
+  is done. A failed run deletes what it inserted.
+
+### Key Learnings
+1. **No inserting at the top of a page.** `notion-client` 2.7.0 pins API version
+   2025-09-03, where `blocks.children.append` only takes `after`. A missing entry
+   therefore can't be created above the others, so the stage stops and asks for
+   the heading instead. That is also the safer behaviour.
+2. **People note titles leak.** Wikilinks without an alias flatten to the note's
+   title, qualifier included ("Lizzie Francis (Comms Team)", and less neutral ones),
+   and speaker labels carry the same titles. Pushed transcripts had been going out
+   that way. `extract_transcript` now writes linked people and speaker labels
+   through `display_name`, which drops trailing brackets, so both the transcript
+   push and the write-up get clean names.
+3. **Auto-linked names come out doubled** when a first name was linked and the
+   surname stayed behind ("Shon Pan Pan"). The prompt says so and asks for each
+   name once.
+4. **`NotionPeople` is shared** between the two stages by passing the uploader's
+   instance, so the 45-second guest scan runs once per 15 minutes, not once each.
+
+### Files Changed
+- `processors/notes/executive_meeting_notes.py` - the stage
+- `prompts/executive_meeting_notes.md` - its prompt
+- `processors/common/meeting_series.py`, `config/user_config.py` - series from filename
+- `processors/common/notion_people.py` - people lookup, moved out of the uploader; `find` added
+- `integrations/notion_integration.py` - `iter_children`, `insert_after`, `delete_block`
+- `processors/notes/transcript_classifier.py`, `main.py`, `config/paths.py` - wiring
+
+---
+
 ## 2026-11-23: Entity Resolution After A Month Of Real Answers
 
 ### Problem

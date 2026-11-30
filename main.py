@@ -43,6 +43,7 @@ from processors.notes.interaction_logger import InteractionLogger
 from processors.audio.video_to_audio import VideoToAudioProcessor
 from processors.notes.base import NoteProcessor
 from processors.notes.notion_uploader import NotionUploadProcessor
+from processors.notes.executive_meeting_notes import ExecutiveMeetingNotes
 from processors.notes.entity_resolver import EntityResolver
 from processors.notes.inbox_generator import InboxGenerator
 from processors.notes.email_digest import EmailDigestProcessor
@@ -114,6 +115,7 @@ def instantiate_all_processors(discord_io: DiscordIOCore) -> Dict[str, Any]:
         InteractionLogger,
         InteractionLogger,
         NotionUploadProcessor,
+        ExecutiveMeetingNotes,
         EntityResolver
     ]
 
@@ -160,6 +162,13 @@ def instantiate_all_processors(discord_io: DiscordIOCore) -> Dict[str, Any]:
                 instance = cls(input_dir=PATHS.transcriptions)
             elif cls is NotionUploadProcessor:
                 instance = cls(input_dir=PATHS.transcriptions, database_url=PATHS.meeting_transcripts_notion_database_url)
+            elif cls is ExecutiveMeetingNotes:
+                # Listed after the transcript push, whose Notion people lookup it shares.
+                instance = cls(
+                    input_dir=PATHS.transcriptions,
+                    page_url=PATHS.executive_meeting_notion_page_url,
+                    people=processors[NotionUploadProcessor.stage_name].people,
+                )
             elif cls is EntityResolver:
                 instance = cls(input_dir=PATHS.transcriptions)
 

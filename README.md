@@ -37,6 +37,7 @@ A document processing pipeline for audio transcription and note management.
 | `EmailSummaryGenerator` | Generates AI summaries for email digests and maintains monthly index |
 | `InboxGenerator` | Generates inbox showing files awaiting user input (multi-directory) |
 | `NotionUploadProcessor` | Pushes a meeting's raw transcript to Notion, on request, shared only with the people the note names |
+| `ExecutiveMeetingNotes` | Writes the executive team meeting up on its Notion page: actions per person, notes per topic, link to the transcript |
 
 ### External Content Processors
 | Processor | Description |
@@ -200,6 +201,10 @@ this stage must not do, so it fails closed:
 - The participant list is set when the page is created and read back right
   after; if Notion holds anything else, the page goes to the trash.
 
+People are written in the pushed transcript as they are called, without the
+bracketed qualifier their People note's title may carry: `[[Sam Hill (met at
+EAG)]]` and a `Sam Hill (met at EAG):` speaker label both become `Sam Hill`.
+
 Once pushed, the note gets `notion_transcript_url` and `notion_shared_with` (the
 list actually shared with). Changing `notion_access` afterwards does nothing —
 edit the column in Notion. The stage waits for `entities_resolved`, so ticking
@@ -208,6 +213,42 @@ the box early is fine.
 The database must be shared with the `Noteflow` integration (the
 `NOTION_TOKEN`), and that integration needs the *Read user information including
 email addresses* capability.
+
+### Meetings With a Step of Their Own
+
+Some recurring meetings end with a step no other meeting has. Which meeting a
+note is an instance of is a `meeting_series` property in its frontmatter. The
+classifier sets it when the recording was named after the series
+(`2026-11-30-executive-team.m4a` gives `meeting_series: executive-team`; the
+names are in `MEETING_SERIES`, `config/user_config.py`), and it can be typed or
+removed by hand in Obsidian. It is never guessed from what was said: these steps
+publish to places other people read.
+
+**Executive team meeting.** Once the transcript is in Notion, the meeting is
+written up in its entry on the *Executive Team Meeting* page, in the layout that
+page already uses: each person's actions under their name, notes by topic, and a
+link to the transcript.
+
+- It only runs after `notion_transcript_pushed`, so the `notion_push` tick is
+  the go-ahead for both. No tick, no write-up.
+- The entry has to exist: a heading with the meeting's date, as added before
+  each meeting with the agenda. A recording named a day or two late goes to the
+  latest entry of the six days before that is not written up yet. With no entry
+  to write into, nothing is written and the inbox says so.
+- It only adds. What people typed stays where it is and new lines go after it;
+  the only things removed are placeholder bullets (exactly `X`, or empty). A
+  name left with nothing but placeholders gets "No actions recorded".
+- People are @mentioned through their `notion_email`, as for the transcript
+  push. Someone without one is named in bold instead; nothing is blocked.
+- The *Transcript:* line goes in last and marks the entry as done. An entry that
+  has one, added by this stage or by hand, is never written to again.
+- If a write fails partway, what was added in that run is taken back out.
+- The write-up is made from the transcript and the entry's agenda only, not from
+  the vault's own meeting summary, which is written with People notes and other
+  meetings as context.
+
+The note gets `executive_notes_url`. The page itself (not the *Private Meetings*
+database around it) must be shared with the `Noteflow` integration.
 
 ## Usage
 
@@ -476,6 +517,7 @@ skip_stages:
 The names are the `processing_stages` entries: `transcribed`, `classified`,
 `speakers_identified`, `entities_resolved`, `meeting_summarized`,
 `interactions_logged`, `todoist_synced`, `notion_transcript_pushed`,
+`executive_notes_pushed`,
 `email_summary_generated`, and so on. A note held at an unfilled form still
 shows in the inbox — `skip_stages` only narrows what runs, it does not stop
 the note.

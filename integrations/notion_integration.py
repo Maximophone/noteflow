@@ -1,5 +1,6 @@
+import re
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 import httpx
 from notion_client.errors import APIResponseError, RequestTimeoutError
@@ -34,6 +35,35 @@ def _retrying(call: Callable[[], Any], what: str) -> Any:
                 raise
             logger.warning("Notion %s failed (%s), retrying in %ss", what, e, delay)
             time.sleep(delay)
+
+
+def page_id_from_url(url: str) -> Optional[str]:
+    """The page id a Notion URL ends in, whatever title slug comes before it."""
+    path = re.split(r"[?#]", url.strip())[0].replace("-", "")
+    match = re.search(r"[0-9a-fA-F]{32}$", path)
+    return match.group(0).lower() if match else None
+
+
+def rich_text_of(block: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """A block's rich text runs, or none for block types that carry no text."""
+    body = block.get(block.get("type", ""))
+    return (body.get("rich_text") or []) if isinstance(body, dict) else []
+
+
+def plain_text_of(block: Dict[str, Any]) -> str:
+    """A block's text as Notion displays it. Works on blocks about to be sent, too."""
+    return "".join(
+        run.get("plain_text") or (run.get("text") or {}).get("content") or ""
+        for run in rich_text_of(block)
+    )
+
+
+def _typed_text(block: Dict[str, Any]) -> str:
+    """Only the typed text, without mentions: the part that reads the same before and after sending."""
+    return "".join(
+        (run.get("text") or {}).get("content") or ""
+        for run in rich_text_of(block) if run.get("type") == "text"
+    )
 
 
 class NotionClient:
@@ -236,6 +266,80 @@ class NotionClient:
             if not response.get("has_more"):
                 return count
             cursor = response.get("next_cursor")
+
+    def iter_children(self, block_id: str) -> Iterator[Dict[str, Any]]:
+        """A page's or block's children in order, fetched as they are consumed.
+
+        Lazy on purpose: a long page is read a hundred blocks at a time, and
+        a caller that finds what it wants near the top stops there.
+        """
+        cursor = None
+        while True:
+            kwargs = {"block_id": block_id, "page_size": 100}
+            if cursor:
+                kwargs["start_cursor"] = cursor
+            response = _retrying(lambda: self.client.blocks.children.list(**kwargs), "block list")
+            yield from response.get("results", [])
+            if not response.get("has_more"):
+                return
+            cursor = response.get("next_cursor")
+
+    def insert_after(self, parent_id: str, after_id: str, blocks: List[Dict[str, Any]]) -> List[str]:
+        """Insert blocks among a parent's children, right after `after_id`. Returns their ids.
+
+        An insert whose response was lost is looked for before it is sent
+        again, since sending it twice would write the same lines twice.
+        """
+        created: List[str] = []
+        for start in range(0, len(blocks), MAX_BLOCKS_PER_REQUEST):
+            chunk = blocks[start:start + MAX_BLOCKS_PER_REQUEST]
+            created += self._insert_chunk(parent_id, created[-1] if created else after_id, chunk)
+        return created
+
+    def _insert_chunk(self, parent_id: str, after_id: str, chunk: List[Dict[str, Any]]) -> List[str]:
+        for delay in RETRY_DELAYS_SECONDS + (None,):
+            try:
+                response = self.client.blocks.children.append(
+                    block_id=parent_id, children=chunk, after=after_id)
+            except Exception as e:
+                if delay is None or not _is_transient(e):
+                    raise
+                logger.warning("Notion insert failed (%s), checking the page", e)
+                time.sleep(delay)
+                landed = self._following(parent_id, after_id, len(chunk))
+                if landed and self._same(landed[0], chunk[0]):
+                    return [b["id"] for b in landed]  # it landed; only the response was lost
+                continue
+            results = response.get("results") or []
+            if len(results) == len(chunk):
+                return [b["id"] for b in results]
+            # Not the shape expected: read the ids off the page instead of guessing.
+            return [b["id"] for b in self._following(parent_id, after_id, len(chunk))]
+
+    def _following(self, parent_id: str, after_id: str, count: int) -> List[Dict[str, Any]]:
+        """The `count` children that come right after `after_id`."""
+        following: List[Dict[str, Any]] = []
+        found = False
+        for block in self.iter_children(parent_id):
+            if found:
+                following.append(block)
+                if len(following) == count:
+                    break
+            elif block["id"].replace("-", "") == after_id.replace("-", ""):
+                found = True
+        return following
+
+    @staticmethod
+    def _same(stored: Dict[str, Any], sent: Dict[str, Any]) -> bool:
+        return stored.get("type") == sent.get("type") and _typed_text(stored) == _typed_text(sent)
+
+    def delete_block(self, block_id: str) -> None:
+        """Move a block to the trash. Already there counts as done."""
+        try:
+            _retrying(lambda: self.client.blocks.delete(block_id=block_id), "block delete")
+        except APIResponseError as e:
+            if "archived" not in str(e):
+                raise
 
     def get_page(self, page_id: str) -> Dict[str, Any]:
         return _retrying(lambda: self.client.pages.retrieve(page_id=page_id), "page lookup")

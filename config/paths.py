@@ -133,6 +133,10 @@ class Paths:
         # "Meeting Transcripts" in the PauseAI Global workspace. Must be shared
         # with the NOTION_TOKEN integration ("Noteflow").
         self.meeting_transcripts_notion_database_url = "https://www.notion.so/2f68114391768068b8f4fd0db2fd18a3"
+        # "Executive Team Meeting": the running page the executive team's
+        # meetings are written up on. The page itself must be shared with the
+        # integration -- not the Private Meetings database it sits in.
+        self.executive_meeting_notion_page_url = "https://www.notion.so/2f68114391768010a228f91a06ac5f7b"
 
     def __iter__(self):
         """Allow iteration over all paths for directory creation."""

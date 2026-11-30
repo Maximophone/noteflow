@@ -98,3 +98,69 @@ def test_trashing_an_already_trashed_page_is_fine(monkeypatch):
 
     api.update = already_trashed
     client.trash_page("page-1")
+
+
+class FakeBlocks:
+    """A parent's children, for inserts at a position."""
+
+    def __init__(self, failures):
+        self.failures = list(failures)
+        self.blocks = [{"id": "a", "type": "paragraph", "paragraph": {"rich_text": []}},
+                       {"id": "z", "type": "paragraph", "paragraph": {"rich_text": []}}]
+        self.counter = 0
+
+    def append(self, block_id, children, after):
+        outcome = self.failures.pop(0) if self.failures else None
+        if outcome != "dropped":
+            at = next(i for i, b in enumerate(self.blocks) if b["id"] == after) + 1
+            stored = []
+            for child in children:
+                self.counter += 1
+                stored.append({"id": f"new-{self.counter}", **child})
+            self.blocks[at:at] = stored
+        if outcome:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        return {"results": stored}
+
+    def list(self, block_id, page_size, start_cursor=None):
+        return {"results": list(self.blocks), "has_more": False}
+
+
+def bullet(text):
+    return {"type": "bulleted_list_item",
+            "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": text}}]}}
+
+
+def make_inserting_client(failures, monkeypatch):
+    monkeypatch.setattr(notion_integration.time, "sleep", lambda s: None)
+    api = FakeBlocks(failures)
+    client = NotionClient.__new__(NotionClient)
+    client.client = type("C", (), {})()
+    client.client.blocks = type("B", (), {"children": api})()
+    return client, api
+
+
+class TestInsertAfter:
+    def test_inserts_in_place_and_returns_ids(self, monkeypatch):
+        client, api = make_inserting_client([], monkeypatch)
+        ids = client.insert_after("page", "a", [bullet("one"), bullet("two")])
+        assert ids == ["new-1", "new-2"]
+        assert [b["id"] for b in api.blocks] == ["a", "new-1", "new-2", "z"]
+
+    def test_lost_response_is_not_sent_twice(self, monkeypatch):
+        client, api = make_inserting_client(["lost"], monkeypatch)
+        ids = client.insert_after("page", "a", [bullet("one"), bullet("two")])
+        assert ids == ["new-1", "new-2"]
+        assert len(api.blocks) == 4
+
+    def test_dropped_request_is_sent_again(self, monkeypatch):
+        client, api = make_inserting_client(["dropped"], monkeypatch)
+        ids = client.insert_after("page", "a", [bullet("one")])
+        assert ids == ["new-1"]
+        assert [b["id"] for b in api.blocks] == ["a", "new-1", "z"]
+
+    def test_gives_up_after_repeated_failures(self, monkeypatch):
+        client, api = make_inserting_client(["dropped"] * 10, monkeypatch)
+        with pytest.raises(httpx.RemoteProtocolError):
+            client.insert_after("page", "a", [bullet("one")])
+        assert len(api.blocks) == 2
