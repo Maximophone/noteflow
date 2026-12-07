@@ -353,6 +353,52 @@ Maxime Fournes: I spoke with Nora and Tom about Posia.
         assert "entity_resolution_pending" not in content
 
 
+class TestSpeakerLabels:
+    """A speaker's label is linked from the confirmed speakers, whatever was detected."""
+
+    MAPPING = {"final_speaker_mapping": {
+        "Speaker A": {"name": "Maxime Fournes", "person_id": "[[Maxime Fournes]]"},
+        "Speaker B": {"name": "Lizzie Francis (Comms Team)", "person_id": "[[Lizzie Francis (Comms Team)]]"},
+        "Speaker C": {"name": "Nora", "person_id": "[[Nora Castell]]"},
+        "Speaker D": {"name": "Speaker D", "person_id": ""},
+    }}
+
+    def test_labels_become_links(self, mock_resolver):
+        transcript = (
+            "Maxime Fournes:\nHello.\n\n"
+            "Lizzie Francis (Comms Team):\nHi Maxime Fournes: good to see you.\n\n"
+            "Nora:\nNora here.\n\n"
+            "Speaker D:\nAnd me."
+        )
+        assert mock_resolver._link_speaker_labels(transcript, self.MAPPING) == (
+            "[[Maxime Fournes]]:\nHello.\n\n"
+            "[[Lizzie Francis (Comms Team)]]:\nHi Maxime Fournes: good to see you.\n\n"
+            "[[Nora Castell|Nora]]:\nNora here.\n\n"
+            "Speaker D:\nAnd me."
+        )
+
+    def test_lone_speaker_label_keeps_its_organisation(self, mock_resolver):
+        linked = mock_resolver._link_speaker_labels("Maxime Fournes ([[Pause IA]]): Hello.", self.MAPPING)
+        assert linked == "[[Maxime Fournes]] ([[Pause IA]]): Hello."
+
+    def test_no_speaker_mapping(self, mock_resolver):
+        assert mock_resolver._link_speaker_labels("Maxime Fournes: Hello.", {}) == "Maxime Fournes: Hello."
+
+    async def test_first_name_alone_detected_does_not_split_the_label(self, mock_resolver):
+        """Only "Maxime" was detected: the label must not become "[[Maxime Fournes]] Fournes:"."""
+        triage = TestConfidenceTriage()
+        triage._setup(mock_resolver, [triage.answer("Maxime", "[[Maxime Fournes]]", 0.99)])
+        path = mock_resolver.input_dir / "sync.md"
+        path.write_text(path.read_text() + "\nMaxime Fournes: Call me Maxime.\n")
+
+        await mock_resolver.process_file("sync.md")
+
+        content = path.read_text()
+        assert "[[Maxime Fournes]]: I spoke with Nora" in content
+        assert "[[Maxime Fournes]]: Call me [[Maxime Fournes]]." in content
+        assert "]] Fournes" not in content
+
+
 class TestResolveMentions:
     async def test_malformed_json_is_retried(self, mock_resolver):
         from processors.notes.entity_registry import EntityRegistry

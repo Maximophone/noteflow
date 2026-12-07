@@ -4,6 +4,41 @@ A running log of technical discoveries, design decisions, and implementation not
 
 ---
 
+## 2026-12-07: Speaker Labels Split By Entity Linking
+
+### Problem
+The 7 December executive team transcript had every speaker label doubled:
+`[[Nathaniel Cooke]] Cooke:`. The Notion push flattens the link, so the page the
+team reads said "Nathaniel Cooke Cooke:".
+
+### Cause
+Speaker identification writes the label as plain text ("Nathaniel Cooke:") and
+nothing linked it on purpose. It became `[[Nathaniel Cooke]]:` only as a side
+effect of entity resolution replacing detected names, and only when the detector
+happened to report the attendee's full name. When it reported just "Nathaniel",
+the first word of the label was replaced and the surname was left behind. Whether
+a transcript came out right was therefore down to the detection model's output
+that day: 190 of about 1,700 transcripts since December 2025 have split labels.
+Notes titled with a qualifier fared worse ("[[Lizzie Francis (Comms Team)]]
+(Comms Team):"), since a detected name never includes the qualifier.
+
+### Fix
+`EntityResolver._link_speaker_labels` links the labels from `final_speaker_mapping`
+before detected names are replaced. The replacement skips existing links, so the
+label is then left alone. A speaker entered with an alias keeps it
+(`[[Nora Castell|Nora]]:`).
+
+`scripts/repair_speaker_labels.py` repairs transcripts written before the fix. It
+only touches a label that links to one of the note's confirmed speakers and is
+followed by the end of that speaker's name. Dry run by default.
+
+### Files Changed
+- `processors/notes/entity_resolver.py`
+- `scripts/repair_speaker_labels.py`
+- `tests/test_entity_resolver.py`
+
+---
+
 ## 2026-11-30: A Step Of Its Own For The Executive Team Meeting
 
 ### Problem

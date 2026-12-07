@@ -967,6 +967,36 @@ class EntityResolver(NoteProcessor):
         frontmatter.pop('detected_entities', None)
         await self._finalize(filename, frontmatter, transcript, resolved_entities, reviewed=reviewed)
 
+    @staticmethod
+    def _link_speaker_labels(transcript: str, frontmatter: Dict) -> str:
+        """Turn each identified speaker's label ("Nora Castell:") into a link to their note.
+
+        Who is speaking was confirmed at speaker identification, so the label
+        does not depend on what entity detection picked up. Left to the
+        replacement of detected names below, a label is linked whole only if
+        the speaker's full name was detected: with just the first name
+        detected it came out as "[[Nora Castell]] Castell:".
+        """
+        mapping = frontmatter.get("final_speaker_mapping") or {}
+        for speaker in mapping.values():
+            if not isinstance(speaker, dict):
+                continue
+            name = str(speaker.get("name") or "").strip()
+            link = str(speaker.get("person_id") or "").strip()
+            if not name or not (link.startswith("[[") and link.endswith("]]")):
+                continue
+            target = link[2:-2].split("|")[0].strip()
+            # Someone entered as [[Nora Castell|Nora]] keeps the name they were given
+            label = link if name == target else f"[[{target}|{name}]]"
+            # A label opens a line; a lone speaker's is followed by their organisation
+            transcript = re.sub(
+                r"^" + re.escape(name) + r"(?=:| \(\[\[)",
+                lambda _match, label=label: label,
+                transcript,
+                flags=re.MULTILINE,
+            )
+        return transcript
+
     async def _finalize(
         self, filename: str, frontmatter: Dict, transcript: str,
         entities: List[Dict[str, Any]], reviewed: Optional[int] = None,
@@ -983,6 +1013,8 @@ class EntityResolver(NoteProcessor):
             }
             for e in entities
         ]
+
+        transcript = self._link_speaker_labels(transcript, frontmatter)
 
         # Prepare replacements mapping
         replacements = {}
