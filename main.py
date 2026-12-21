@@ -75,6 +75,28 @@ scheduler = AsyncIOScheduler()
 # picked up from wherever they stopped.
 EMAIL_POST_DIGEST_STAGES_ENABLED = False
 
+# The three stages that push tasks to Todoist (meeting action items, dictated
+# todo memos, commitments in idea notes) are switched off: Todoist is no longer
+# in use. While off, nothing reads or writes Todoist and no AI call is made for
+# task extraction; dictated todo memos are still transcribed and classified but
+# go no further. Notes are not marked with these stages, so setting this back to
+# True would sync every note dated since each stage's START_DATE -- move those
+# dates forward first.
+TODOIST_STAGES_ENABLED = False
+TODOIST_STAGE_CLASSES = (TodoistSyncProcessor, TodoProcessor, IdeaTaskProcessor)
+
+
+def without_disabled_stages(classes: list) -> list:
+    """Drop the note processor classes whose stages are switched off above."""
+    if TODOIST_STAGES_ENABLED:
+        return classes
+
+    logger.warning(
+        "Todoist stages are disabled (TODOIST_STAGES_ENABLED): %s will not run.",
+        ", ".join(cls.stage_name for cls in TODOIST_STAGE_CLASSES),
+    )
+    return [cls for cls in classes if cls not in TODOIST_STAGE_CLASSES]
+
 
 def instantiate_all_processors(discord_io: DiscordIOCore) -> Dict[str, Any]:
     """Instantiate all processor classes and return a dictionary mapping stage_name to instance."""
@@ -118,6 +140,8 @@ def instantiate_all_processors(discord_io: DiscordIOCore) -> Dict[str, Any]:
         ExecutiveMeetingNotes,
         EntityResolver
     ]
+
+    note_processor_classes = without_disabled_stages(note_processor_classes)
 
     for cls in note_processor_classes:
         if not issubclass(cls, NoteProcessor):

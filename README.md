@@ -16,7 +16,7 @@ A document processing pipeline for audio transcription and note management.
 - **Speaker Identification** - AI-assisted speaker identification with inline Obsidian validation forms
 - **Entity Resolution** - AI detection and resolution of named entities (people, orgs) to Obsidian wikilinks, with calibrated confidence so only uncertain ones need review
 - **Interaction Logging** - Generates meeting notes for participants and brief context logs for mentioned people
-- **Todoist Sync** - Turns meeting action items, dictated todo memos and commitments buried in idea notes into Todoist tasks, with AI-chosen project, section, due date, urgency and labels
+- **Todoist Sync** (currently switched off) - Turns meeting action items, dictated todo memos and commitments buried in idea notes into Todoist tasks, with AI-chosen project, section, due date, urgency and labels
 
 ### Note Processors
 | Processor | Description |
@@ -110,6 +110,11 @@ NOTEFLOW_FFMPEG=...            # ffmpeg path, if not on PATH
 ```
 
 ### Todoist Sync
+
+> **Currently switched off.** `TODOIST_STAGES_ENABLED = False` in `main.py` keeps all
+> three stages below from being scheduled, so nothing is sent to Todoist. Dictated todo
+> memos are still transcribed and classified, then stop there. Before turning it back
+> on, move each stage's `START_DATE` forward, or every note since then is synced.
 
 Three stages push tasks to Todoist, sharing all their machinery via
 `processors/notes/todoist_base.py`:
@@ -278,7 +283,8 @@ Press **⌃⌥Space** and a panel appears: `T` records a todo, `I` records an id
 recording, `⏎` saves and `esc` discards; pressing ⌃⌥Space again also saves. The
 memo lands in `Audio/Incoming` named so the transcriber picks it up and the
 classifier is forced to the right category, and from there it is the normal
-pipeline — transcription, then Todoist.
+pipeline — transcription, then Todoist (while the
+Todoist stages are off, a recorded todo stops at the transcript).
 
 #### Dictate to clipboard (`D`)
 

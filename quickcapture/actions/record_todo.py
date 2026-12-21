@@ -1,4 +1,8 @@
-"""Record a dictated todo: TodoProcessor turns it into Todoist tasks."""
+"""Record a dictated todo: TodoProcessor turns it into Todoist tasks.
+
+The Todoist stages are currently off (TODOIST_STAGES_ENABLED in main.py), so the
+memo stops at its transcript.
+"""
 
 from . import Action, CaptureContext, register
 

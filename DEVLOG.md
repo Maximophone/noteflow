@@ -4,6 +4,48 @@ A running log of technical discoveries, design decisions, and implementation not
 
 ---
 
+## 2026-12-21: Todoist Stages Switched Off
+
+### Problem
+The NoteFlow Inbox listed meeting notes failing at `todoist_synced` with
+"N of M tasks failed to sync".
+
+### Cause
+Todoist caps a project at 300 open tasks. The PauseAI project reached it (305 open,
+303 of them created by NoteFlow and never completed), so every new task filed there
+came back `403 MAX_ITEMS_LIMIT_REACHED`. The first refusal was on 10 December.
+
+A failed push leaves the stage unmarked, so the note was retried on every scheduler
+cycle, about every 30 seconds. Each retry cost one AI call and re-ran the whole note,
+including the tasks that had worked: an item matched to an existing task had another
+"Restated in ..." paragraph appended to that task's description every time. By the
+time the stages were switched off on 21 December there had been over 12,000 failed
+runs, and the two worst-hit tasks had each been rewritten more than 5,000 times. A
+note only stopped retrying when the model happened to call all of its items duplicates.
+
+### Fix
+Todoist is no longer in use, so the stages are off rather than repaired:
+`TODOIST_STAGES_ENABLED = False` in `main.py` keeps `TodoistSyncProcessor`,
+`TodoProcessor` and `IdeaTaskProcessor` from being instantiated or scheduled. The
+code and its tests stay.
+
+### Notes
+- Dictated todo memos (`category: todo`, quick capture `T`) now stop at the
+  transcript. They went to the Obsidian "Todo Directory" before Todoist.
+- Notes are not marked with the three stage names while the switch is off. Turning
+  it back on would sync everything dated since each stage's `START_DATE`, so move
+  those forward first.
+- If the stages come back, a permanent refusal (4xx) should not be retried every
+  cycle, and a retry should not re-append to tasks it already updated.
+
+### Files Changed
+- `main.py`
+- `tests/test_main_stage_switches.py`
+- `README.md`
+- `quickcapture/actions/record_todo.py`
+
+---
+
 ## 2026-12-07: Speaker Labels Split By Entity Linking
 
 ### Problem
